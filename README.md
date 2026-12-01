@@ -7,7 +7,7 @@ Telefonun kamerasından en iyi fotoğrafı çıkarmak için yapılmış bir Andr
 - **Süper mod (4 veya 8 kare).** Kareleri hizalayıp birleştirir, böylece gürültü azalır ve detay artar.
 - **Otomatik iyileştirme.** Işık, kontrast ve canlılığı dengeler, kenarları koruyarak gürültüyü azaltır ve keskinleştirir.
 - **Çıkış boyutu.** Kameranın kendi çözünürlüğü, 4K (3840 px) veya 8K (7680 px).
-- **Yapay zeka ile çek (⋮ menüsü).** Real-ESRGAN modeli telefonun içinde çalışır ve fotoğrafı temizleyip 4 kat büyütür.
+- **Pro lensler (⋮ menüsü).** Pro 1 Gece Yarısı, Pro 2 Bluesky, Pro 3 Sunset, Pro 4 Cool Dust. Vizörde canlı görünür, yoğunluğu ayarlanır.
 - **Tam sensör çözünürlüğü.** Telefon izin veriyorsa 50 MP gibi tam çözünürlükte çeker (TEK KARE modunda).
 - **Yakınlaştırma.** 200x'e kadar gider: kameranın donanım zoom'u bitince dijital kırpma devreye girer.
 - **Kamera bilgisi (⋮ menüsü).** Telefonun kameralarının hangi çözünürlükleri verdiğini gösterir.

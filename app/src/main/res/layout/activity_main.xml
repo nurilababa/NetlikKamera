@@ -76,6 +76,14 @@
                 android:layout_width="match_parent"
                 android:layout_height="match_parent" />
 
+            <ImageView
+                android:id="@+id/lensOverlay"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:contentDescription="Lens önizlemesi"
+                android:scaleType="matrix"
+                android:visibility="gone" />
+
             <TextView
                 android:id="@+id/zoomText"
                 android:layout_width="wrap_content"
@@ -159,15 +167,14 @@
                     android:focusable="true" />
 
                 <TextView
-                    android:id="@+id/aiBadge"
+                    android:id="@+id/lensBadge"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_gravity="center"
                     android:background="@drawable/ai_badge"
                     android:paddingStart="7dp"
                     android:paddingEnd="7dp"
-                    android:text="AI"
-                    android:textColor="#E4002B"
+                                        android:textColor="#E4002B"
                     android:textSize="14sp"
                     android:textStyle="bold"
                     android:visibility="gone" />
@@ -221,21 +228,60 @@
             android:textSize="22sp"
             android:textStyle="bold" />
 
-        <Switch
-            android:id="@+id/aiSwitch"
-            android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:layout_marginTop="10dp"
-            android:text="Yapay zeka ile çek"
-            android:textColor="#FFFFFF"
-            android:textSize="17sp" />
-
         <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Lensler"
+            android:textColor="#FFFFFF"
+            android:textSize="17sp"
+            android:textStyle="bold" />
+
+        <HorizontalScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Çektikten sonra yapay zeka fotoğrafı temizler, netleştirir ve büyütür. Telefonun içinde çalışır, internet gerekmez. 4K'da yaklaşık 20–60 saniye, 8K'da 1–4 dakika sürer."
-            android:textColor="#A0FFFFFF"
-            android:textSize="13sp" />
+            android:layout_marginTop="8dp"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/lensRow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="6dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Yoğunluk"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp" />
+
+            <SeekBar
+                android:id="@+id/strengthBar"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="100"
+                android:progressTint="#E4002B"
+                android:thumbTint="#E4002B" />
+
+            <TextView
+                android:id="@+id/strengthText"
+                android:layout_width="44dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+        </LinearLayout>
 
         <Switch
             android:id="@+id/maxSwitch"

@@ -45,7 +45,8 @@ object Processor {
         rotation: Int,
         targetLong: Int,
         crop: Float,
-        ai: Boolean,
+        lens: Int,
+        strength: Float,
         progress: (String) -> Unit
     ): Result {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -77,8 +78,7 @@ object Processor {
             work = stack(shots, w, h, c, progress)
         }
 
-        val out: Bitmap = if (ai) aiPipeline(ctx, work, targetLong, progress)
-        else classicPipeline(work, stacked, targetLong, progress)
+        val out: Bitmap = classicPipeline(work, stacked, targetLong, lens, strength, progress)
 
         progress("Kaydediliyor…")
         val thumb = makeThumb(out, rotation)
@@ -89,9 +89,15 @@ object Processor {
         return Result(uri, thumb, outW, outH)
     }
 
-    private fun classicPipeline(work: Bitmap, stacked: Boolean, targetLong: Int, progress: (String) -> Unit): Bitmap {
+    private fun classicPipeline(
+        work: Bitmap, stacked: Boolean, targetLong: Int, lens: Int, strength: Float, progress: (String) -> Unit
+    ): Bitmap {
         progress("Netleştiriliyor…")
         enhance(work, stacked)
+        if (lens != Looks.NONE) {
+            progress(Looks.byId(lens).pro + " · " + Looks.byId(lens).name + " uygulanıyor…")
+            applyLens(work, lens, strength)
+        }
         if (targetLong <= 0) return work
         val cur = max(work.width, work.height)
         return when {
@@ -108,25 +114,21 @@ object Processor {
         }
     }
 
-    private fun aiPipeline(ctx: Context, work: Bitmap, targetLong: Int, progress: (String) -> Unit): Bitmap {
-        progress("Yapay zeka hazırlanıyor…")
-        process3(work, buildLut(work), 0.18f, 0f, 0f, 4f) // sadece ışık ve renk
-        val tgt = if (targetLong > 0) targetLong else 4096
-        val inLong = min(max(work.width, work.height), max(64, tgt / 4))
-        val small = scaleSmooth(work, inLong, recycleSrc = true)
-        var up = AiEnhancer.upscale(ctx, small) { pct -> progress("Yapay zeka çalışıyor %$pct") }
-        small.recycle()
-        val cur = max(up.width, up.height)
-        if (cur < tgt * 0.95f) {
-            progress("Boyutlandırılıyor…")
-            val s = tgt.toFloat() / cur
-            val big = Bitmap.createScaledBitmap(up, (up.width * s).roundToInt(), (up.height * s).roundToInt(), true)
-            if (big !== up) up.recycle()
-            up = big
+    /** Lensi fotoğrafa satır satır uygular (az bellek). */
+    private fun applyLens(bmp: Bitmap, lens: Int, strength: Float) {
+        val w = bmp.width
+        val h = bmp.height
+        // Gren, ekrandakiyle aynı iri görünsün (vizör ~640 px)
+        val gs = max(1, max(w, h) / 900)
+        val row = IntArray(w * BAND)
+        var y0 = 0
+        while (y0 < h) {
+            val bh = min(BAND, h - y0)
+            bmp.getPixels(row, 0, w, 0, y0, w, bh)
+            for (j in 0 until bh) Looks.applyRow(lens, row, j * w, w, y0 + j, h, strength, gs)
+            bmp.setPixels(row, 0, w, 0, y0, w, bh)
+            y0 += bh
         }
-        progress("Son rötuş…")
-        if (up.isMutable) sharpenOnly(up, 0.2f)
-        return up
     }
 
     /** Kaliteli küçültme: yarıya yarıya inerek (kırçıl kenar olmasın) */

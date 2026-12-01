@@ -11,7 +11,10 @@ import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.widget.ImageView
+import android.widget.SeekBar
 import android.widget.LinearLayout
 import android.widget.Switch
 import android.widget.TextView
@@ -21,6 +24,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -41,6 +45,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.max
 import kotlin.math.min
+import java.util.concurrent.Executors
+import android.util.Size
 
 class MainActivity : ComponentActivity() {
 
@@ -53,12 +59,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var statusText: TextView
     private lateinit var thumb: ImageView
     private lateinit var shutter: View
-    private lateinit var aiBadge: TextView
+    private lateinit var lensBadge: TextView
+    private lateinit var lensOverlay: ImageView
+    private lateinit var lensRow: LinearLayout
+    private lateinit var strengthText: TextView
     private lateinit var flash: View
     private lateinit var zoomRow: LinearLayout
     private lateinit var menuPanel: View
     private lateinit var infoPanel: View
-    private lateinit var aiSwitch: Switch
     private lateinit var maxSwitch: Switch
     private lateinit var maxNote: TextView
 
@@ -71,7 +79,14 @@ class MainActivity : ComponentActivity() {
     private var normalMp = ""
 
     private var maxInfo: MaxResCamera.Info? = null
-    private var aiOn = false
+    @Volatile private var lens = Looks.NONE
+    @Volatile private var strength = 1f
+    private val lensChips = ArrayList<TextView>()
+    private val analysisExec = Executors.newSingleThreadExecutor()
+    private val frames = arrayOfNulls<Bitmap>(2)
+    private var frameIdx = 0
+    private var frameBuf = IntArray(0)
+    private var frameBytes = ByteArray(0)
     private var maxOn = true
 
     // Yakınlaştırma: kamera donanımı + dijital kırpma, toplam en fazla 200x
@@ -107,18 +122,21 @@ class MainActivity : ComponentActivity() {
         statusText = findViewById(R.id.statusText)
         thumb = findViewById(R.id.thumb)
         shutter = findViewById(R.id.shutter)
-        aiBadge = findViewById(R.id.aiBadge)
+        lensBadge = findViewById(R.id.lensBadge)
+        lensOverlay = findViewById(R.id.lensOverlay)
+        lensRow = findViewById(R.id.lensRow)
+        strengthText = findViewById(R.id.strengthText)
         flash = findViewById(R.id.flash)
         zoomRow = findViewById(R.id.zoomRow)
         menuPanel = findViewById(R.id.menuPanel)
         infoPanel = findViewById(R.id.infoPanel)
-        aiSwitch = findViewById(R.id.aiSwitch)
         maxSwitch = findViewById(R.id.maxSwitch)
         maxNote = findViewById(R.id.maxNote)
 
         modeIdx = prefs.getInt("mode", 1).coerceIn(0, 2)
         sizeIdx = prefs.getInt("size", 1).coerceIn(0, 2)
-        aiOn = prefs.getBoolean("ai", false)
+        lens = prefs.getInt("lens", Looks.NONE)
+        strength = prefs.getInt("strength", 100) / 100f
         maxOn = prefs.getBoolean("max", true)
         updateChips()
 
@@ -180,14 +198,8 @@ class MainActivity : ComponentActivity() {
     // ---------- Menü (3 nokta) ----------
 
     private fun setupMenu() {
-        aiSwitch.isChecked = aiOn
         maxSwitch.isChecked = maxOn
-        aiBadge.visibility = if (aiOn) View.VISIBLE else View.GONE
-        aiSwitch.setOnCheckedChangeListener { _, on ->
-            aiOn = on
-            prefs.edit().putBoolean("ai", on).apply()
-            aiBadge.visibility = if (on) View.VISIBLE else View.GONE
-        }
+        setupLenses()
         maxSwitch.setOnCheckedChangeListener { _, on ->
             maxOn = on
             prefs.edit().putBoolean("max", on).apply()
@@ -207,6 +219,112 @@ class MainActivity : ComponentActivity() {
             infoPanel.visibility = View.VISIBLE
         }
         findViewById<View>(R.id.infoClose).setOnClickListener { infoPanel.visibility = View.GONE }
+    }
+
+    private fun setupLenses() {
+        for (l in Looks.all) {
+            val tv = TextView(this)
+            tv.text = if (l.id == Looks.NONE) "Normal\nlens yok" else "${l.pro}\n${l.name}"
+            tv.setTextColor(0xFFFFFFFF.toInt())
+            tv.textSize = 14f
+            tv.gravity = android.view.Gravity.CENTER
+            tv.setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
+            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(60f))
+            lp.marginEnd = dp(8f)
+            tv.layoutParams = lp
+            tv.setOnClickListener { selectLens(l.id) }
+            lensRow.addView(tv)
+            lensChips.add(tv)
+        }
+        val bar = findViewById<SeekBar>(R.id.strengthBar)
+        bar.progress = (strength * 100).toInt()
+        strengthText.text = "%${bar.progress}"
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                strength = p / 100f
+                strengthText.text = "%$p"
+                prefs.edit().putInt("strength", p).apply()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) {}
+        })
+        selectLens(lens, announce = false)
+    }
+
+    private fun selectLens(id: Int, announce: Boolean = true) {
+        lens = id
+        prefs.edit().putInt("lens", id).apply()
+        val l = Looks.byId(id)
+        for ((i, tv) in lensChips.withIndex()) {
+            tv.setBackgroundResource(if (Looks.all[i].id == id) R.drawable.chip_on else R.drawable.chip)
+        }
+        lensBadge.text = l.badge
+        lensBadge.visibility = if (id == Looks.NONE) View.GONE else View.VISIBLE
+        if (id == Looks.NONE) lensOverlay.visibility = View.GONE
+        if (announce) hint(if (id == Looks.NONE) "Lens kapalı" else "${l.pro} · ${l.name}")
+    }
+
+    /** Canlı vizör: küçük kareye lensi uygulayıp kameranın üstünde gösterir. */
+    private fun analyze(image: androidx.camera.core.ImageProxy) {
+        val l = lens
+        if (l == Looks.NONE) {
+            image.close()
+            return
+        }
+        try {
+            val w = image.width
+            val h = image.height
+            val plane = image.planes[0]
+            val rowStride = plane.rowStride
+            val buf = plane.buffer
+            if (frameBytes.size < buf.remaining()) frameBytes = ByteArray(buf.remaining())
+            val len = buf.remaining()
+            buf.get(frameBytes, 0, len)
+            if (frameBuf.size != w * h) frameBuf = IntArray(w * h)
+            for (y in 0 until h) {
+                var bi = y * rowStride
+                val ro = y * w
+                for (x in 0 until w) {
+                    val r = frameBytes[bi].toInt() and 255
+                    val g = frameBytes[bi + 1].toInt() and 255
+                    val b = frameBytes[bi + 2].toInt() and 255
+                    frameBuf[ro + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                    bi += 4
+                }
+                Looks.applyRow(l, frameBuf, ro, w, y, h, strength, 1)
+            }
+            val rot = image.imageInfo.rotationDegrees
+            frameIdx = 1 - frameIdx
+            var bmp = frames[frameIdx]
+            if (bmp == null || bmp.width != w || bmp.height != h) {
+                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                frames[frameIdx] = bmp
+            }
+            bmp!!.setPixels(frameBuf, 0, w, 0, 0, w, h)
+            val shown = bmp
+            val front = lensFacing == CameraSelector.LENS_FACING_FRONT
+            runOnUiThread {
+                if (lens == Looks.NONE) return@runOnUiThread
+                val vw = lensOverlay.width.toFloat()
+                val vh = lensOverlay.height.toFloat()
+                if (vw > 0 && vh > 0) {
+                    val m = Matrix()
+                    m.postTranslate(-w / 2f, -h / 2f)
+                    m.postRotate(rot.toFloat())
+                    val rw = if (rot % 180 == 0) w else h
+                    val rh = if (rot % 180 == 0) h else w
+                    val sc = max(vw / rw, vh / rh)
+                    m.postScale(if (front) -sc else sc, sc)
+                    m.postTranslate(vw / 2f, vh / 2f)
+                    lensOverlay.imageMatrix = m
+                }
+                lensOverlay.setImageBitmap(shown)
+                lensOverlay.visibility = View.VISIBLE
+            }
+        } catch (_: Exception) {
+        } finally {
+            image.close()
+        }
     }
 
     private fun maxUsable() = maxOn && maxInfo != null
@@ -253,14 +371,15 @@ class MainActivity : ComponentActivity() {
                 null
             }
             updateMaxNote()
-            if (!bindCamera(p, highRes = true)) {
-                if (!bindCamera(p, highRes = false)) showStatus("Kamera açılamadı")
-            }
+            val ok = bindCamera(p, highRes = true, analysis = true) ||
+                bindCamera(p, highRes = false, analysis = true) ||
+                bindCamera(p, highRes = false, analysis = false)
+            if (!ok) showStatus("Kamera açılamadı")
             updateMp()
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun bindCamera(p: ProcessCameraProvider, highRes: Boolean): Boolean {
+    private fun bindCamera(p: ProcessCameraProvider, highRes: Boolean, analysis: Boolean): Boolean {
         return try {
             val aspect = AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
             val pv = Preview.Builder()
@@ -282,7 +401,24 @@ class MainActivity : ComponentActivity() {
 
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
             p.unbindAll()
-            camera = p.bindToLifecycle(this, selector, pv, ic)
+            camera = if (analysis) {
+                val ia = ImageAnalysis.Builder()
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(aspect)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
+                            )
+                            .build()
+                    )
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                ia.setAnalyzer(analysisExec) { img -> analyze(img) }
+                p.bindToLifecycle(this, selector, pv, ic, ia)
+            } else {
+                p.bindToLifecycle(this, selector, pv, ic)
+            }
             imageCapture = ic
 
             val res = ic.resolutionInfo?.resolution
@@ -331,6 +467,8 @@ class MainActivity : ComponentActivity() {
         val extra = zoom / camZoom
         preview.scaleX = extra
         preview.scaleY = extra
+        lensOverlay.scaleX = extra
+        lensOverlay.scaleY = extra
         zoomText.text = if (zoom < 10f) String.format("%.1fx", zoom) else String.format("%.0fx", zoom)
         for ((i, tv) in chipViews.withIndex()) {
             tv.setBackgroundResource(if (kotlin.math.abs(zoomSteps[i] - zoom) < 0.05f) R.drawable.chip_on else R.drawable.chip)
@@ -377,7 +515,8 @@ class MainActivity : ComponentActivity() {
         shutter.alpha = 0.4f
         val useMax = maxUsable() && modeIdx == 0
         val count = modes[modeIdx]
-        val ai = aiOn
+        val lensNow = lens
+        val strengthNow = strength
         val target = when (sizeIdx) {
             1 -> 3840
             2 -> 7680
@@ -401,9 +540,9 @@ class MainActivity : ComponentActivity() {
                     rotation = r.second
                     crop = zoom / camZoom
                 }
-                showStatus(if (ai) "Yapay zeka hazırlanıyor…" else "İşleniyor…")
+                showStatus("İşleniyor…")
                 val result = withContext(Dispatchers.Default) {
-                    Processor.process(this@MainActivity, shots, rotation, target, crop, ai) { msg ->
+                    Processor.process(this@MainActivity, shots, rotation, target, crop, lensNow, strengthNow) { msg ->
                         runOnUiThread { showStatus(msg) }
                     }
                 }

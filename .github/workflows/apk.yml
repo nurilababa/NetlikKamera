@@ -17,19 +17,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Yapay zeka modelini hazırla
-        run: |
-          pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --quiet onnx onnxscript onnxruntime numpy
-          mkdir -p model app/src/main/assets
-          BASE=https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0
-          curl -sSfL -o model/x4v3.pth $BASE/realesr-general-x4v3.pth
-          if curl -sSfL -o model/wdn.pth $BASE/realesr-general-wdn-x4v3.pth; then WDN=model/wdn.pth; else WDN=-; fi
-          python tools/export_esrgan.py model/x4v3.pth $WDN app/src/main/assets/esrgan_x4.onnx
-          ls -la app/src/main/assets
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
