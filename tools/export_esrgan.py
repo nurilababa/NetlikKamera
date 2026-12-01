@@ -55,12 +55,15 @@ def main():
     model.eval()
 
     dummy = torch.rand(1, 3, 64, 64)
-    torch.onnx.export(
-        model, dummy, out_path,
+    kwargs = dict(
         input_names=["input"], output_names=["output"],
         dynamic_axes={"input": {2: "h", 3: "w"}, "output": {2: "h4", 3: "w4"}},
         opset_version=17,
     )
+    try:
+        torch.onnx.export(model, dummy, out_path, dynamo=False, **kwargs)
+    except TypeError:
+        torch.onnx.export(model, dummy, out_path, **kwargs)
 
     # Doğrulama: ONNX çıktısı PyTorch ile aynı mı?
     import onnxruntime as ort
