@@ -1,0 +1,36 @@
+name: APK oluştur
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Derle
+        run: gradle assembleRelease --no-daemon --stacktrace
+      - name: APK'yı hazırla
+        run: cp app/build/outputs/apk/release/app-release.apk NetlikKamera.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NetlikKamera
+          path: NetlikKamera.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: Netlik Kamera v1.${{ github.run_number }}
+          files: NetlikKamera.apk
+          make_latest: true
