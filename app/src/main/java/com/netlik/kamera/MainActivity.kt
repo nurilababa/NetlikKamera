@@ -7,11 +7,16 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.TypedValue
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.Switch
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -34,6 +39,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.max
+import kotlin.math.min
 
 class MainActivity : ComponentActivity() {
 
@@ -41,25 +48,45 @@ class MainActivity : ComponentActivity() {
     private lateinit var modeBtn: TextView
     private lateinit var sizeBtn: TextView
     private lateinit var mpText: TextView
+    private lateinit var zoomText: TextView
     private lateinit var hintText: TextView
     private lateinit var statusText: TextView
     private lateinit var thumb: ImageView
     private lateinit var shutter: View
-    private lateinit var flipBtn: TextView
+    private lateinit var aiBadge: TextView
     private lateinit var flash: View
+    private lateinit var zoomRow: LinearLayout
+    private lateinit var menuPanel: View
+    private lateinit var infoPanel: View
+    private lateinit var aiSwitch: Switch
+    private lateinit var maxSwitch: Switch
+    private lateinit var maxNote: TextView
 
+    private var provider: ProcessCameraProvider? = null
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var busy = false
     private var lastUri: Uri? = null
+    private var normalMp = ""
 
-    // Kare sayısı seçenekleri ve çıkış boyutu seçenekleri
+    private var maxInfo: MaxResCamera.Info? = null
+    private var aiOn = false
+    private var maxOn = true
+
+    // Yakınlaştırma: kamera donanımı + dijital kırpma, toplam en fazla 200x
+    private var zoom = 1f
+    private var camZoom = 1f
+    private val zoomSteps = floatArrayOf(1f, 2f, 5f, 10f, 20f, 50f, 100f, 200f)
+    private val chipViews = ArrayList<TextView>()
+
     private val modes = intArrayOf(1, 4, 8)
     private val modeNames = arrayOf("TEK KARE", "SÜPER 4", "SÜPER 8")
     private val sizeNames = arrayOf("KAMERA", "4K", "8K")
     private var modeIdx = 1
     private var sizeIdx = 1
+
+    private val prefs by lazy { getSharedPreferences("ayar", MODE_PRIVATE) }
 
     private val permLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
@@ -75,16 +102,24 @@ class MainActivity : ComponentActivity() {
         modeBtn = findViewById(R.id.modeBtn)
         sizeBtn = findViewById(R.id.sizeBtn)
         mpText = findViewById(R.id.mpText)
+        zoomText = findViewById(R.id.zoomText)
         hintText = findViewById(R.id.hintText)
         statusText = findViewById(R.id.statusText)
         thumb = findViewById(R.id.thumb)
         shutter = findViewById(R.id.shutter)
-        flipBtn = findViewById(R.id.flipBtn)
+        aiBadge = findViewById(R.id.aiBadge)
         flash = findViewById(R.id.flash)
+        zoomRow = findViewById(R.id.zoomRow)
+        menuPanel = findViewById(R.id.menuPanel)
+        infoPanel = findViewById(R.id.infoPanel)
+        aiSwitch = findViewById(R.id.aiSwitch)
+        maxSwitch = findViewById(R.id.maxSwitch)
+        maxNote = findViewById(R.id.maxNote)
 
-        val prefs = getSharedPreferences("ayar", MODE_PRIVATE)
         modeIdx = prefs.getInt("mode", 1).coerceIn(0, 2)
         sizeIdx = prefs.getInt("size", 1).coerceIn(0, 2)
+        aiOn = prefs.getBoolean("ai", false)
+        maxOn = prefs.getBoolean("max", true)
         updateChips()
 
         modeBtn.setOnClickListener {
@@ -93,9 +128,9 @@ class MainActivity : ComponentActivity() {
             updateChips()
             hint(
                 when (modeIdx) {
-                    0 -> "Tek kare: en hızlı çekim"
+                    0 -> if (maxUsable()) "Tek kare · ${maxInfo?.megapixels} MP tam sensör" else "Tek kare: en hızlı çekim"
                     1 -> "Süper 4: 4 kare birleşir, daha temiz"
-                    else -> "Süper 8: 8 kare, karanlıkta en iyisi. Sabit tut!"
+                    else -> "Süper 8: karanlıkta en iyisi. Sabit tut!"
                 }
             )
         }
@@ -107,19 +142,32 @@ class MainActivity : ComponentActivity() {
                 when (sizeIdx) {
                     0 -> "Kameranın kendi çözünürlüğü"
                     1 -> "4K: 3840 piksel"
-                    else -> "8K: 7680 piksel (dosya büyük olur)"
+                    else -> "8K: 7680 piksel"
                 }
             )
         }
         shutter.setOnClickListener { shoot() }
-        flipBtn.setOnClickListener {
+        findViewById<View>(R.id.flipBtn).setOnClickListener {
             if (busy) return@setOnClickListener
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
                 CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+            zoom = 1f
             startCamera()
         }
         thumb.setOnClickListener { openLast() }
-        setupTapToFocus()
+        setupMenu()
+        setupZoomChips()
+        setupTouch()
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                when {
+                    infoPanel.visibility == View.VISIBLE -> infoPanel.visibility = View.GONE
+                    menuPanel.visibility == View.VISIBLE -> menuPanel.visibility = View.GONE
+                    else -> finish()
+                }
+            }
+        })
 
         val needed = mutableListOf(Manifest.permission.CAMERA)
         if (Build.VERSION.SDK_INT < 29) needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -129,82 +177,188 @@ class MainActivity : ComponentActivity() {
         if (missing.isEmpty()) startCamera() else permLauncher.launch(missing.toTypedArray())
     }
 
+    // ---------- Menü (3 nokta) ----------
+
+    private fun setupMenu() {
+        aiSwitch.isChecked = aiOn
+        maxSwitch.isChecked = maxOn
+        aiBadge.visibility = if (aiOn) View.VISIBLE else View.GONE
+        aiSwitch.setOnCheckedChangeListener { _, on ->
+            aiOn = on
+            prefs.edit().putBoolean("ai", on).apply()
+            aiBadge.visibility = if (on) View.VISIBLE else View.GONE
+        }
+        maxSwitch.setOnCheckedChangeListener { _, on ->
+            maxOn = on
+            prefs.edit().putBoolean("max", on).apply()
+            updateMp()
+        }
+        findViewById<View>(R.id.moreBtn).setOnClickListener {
+            if (busy) return@setOnClickListener
+            menuPanel.visibility = if (menuPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        findViewById<View>(R.id.closeBtn).setOnClickListener { menuPanel.visibility = View.GONE }
+        findViewById<View>(R.id.infoBtn).setOnClickListener {
+            findViewById<TextView>(R.id.infoText).text = try {
+                MaxResCamera.report(this)
+            } catch (e: Exception) {
+                "Bilgi alınamadı: ${e.message}"
+            }
+            infoPanel.visibility = View.VISIBLE
+        }
+        findViewById<View>(R.id.infoClose).setOnClickListener { infoPanel.visibility = View.GONE }
+    }
+
+    private fun maxUsable() = maxOn && maxInfo != null
+
+    private fun updateMaxNote() {
+        val mi = maxInfo
+        if (mi != null) {
+            maxSwitch.isEnabled = true
+            maxNote.text = "Bu kamera ${mi.megapixels} MP (${mi.size.width}×${mi.size.height}) verebiliyor. " +
+                "TEK KARE modunda kullanılır; çekim 2–3 saniye sürer."
+        } else {
+            maxSwitch.isEnabled = false
+            maxNote.text = "Telefonun bu kamerada tam çözünürlüğü başka uygulamalara açmıyor. " +
+                "\"Kamera bilgisi\" ekranının görüntüsünü bana gönder, birlikte bakalım."
+        }
+    }
+
     private fun updateChips() {
         modeBtn.text = modeNames[modeIdx]
         sizeBtn.text = sizeNames[sizeIdx]
+        if (::mpText.isInitialized) updateMp()
     }
+
+    private fun updateMp() {
+        val mi = maxInfo
+        mpText.text = if (mi != null && maxOn && modeIdx == 0) "${mi.megapixels} MP · tam sensör" else normalMp
+    }
+
+    // ---------- Kamera ----------
 
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
-            val provider = try {
+            val p = try {
                 future.get()
             } catch (e: Exception) {
                 showStatus("Kamera açılamadı: ${e.message}")
                 return@addListener
             }
-            // Önce sensörün en yüksek çözünürlük modunu dene, olmazsa normal moda geç
-            if (!bindCamera(provider, highRes = true)) {
-                if (!bindCamera(provider, highRes = false)) {
-                    showStatus("Kamera açılamadı")
-                }
+            provider = p
+            maxInfo = try {
+                MaxResCamera.find(this, lensFacing == CameraSelector.LENS_FACING_BACK)
+            } catch (e: Exception) {
+                null
             }
+            updateMaxNote()
+            if (!bindCamera(p, highRes = true)) {
+                if (!bindCamera(p, highRes = false)) showStatus("Kamera açılamadı")
+            }
+            updateMp()
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun bindCamera(provider: ProcessCameraProvider, highRes: Boolean): Boolean {
+    private fun bindCamera(p: ProcessCameraProvider, highRes: Boolean): Boolean {
         return try {
-            run {
-                val aspect = AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+            val aspect = AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+            val pv = Preview.Builder()
+                .setResolutionSelector(ResolutionSelector.Builder().setAspectRatioStrategy(aspect).build())
+                .build()
+            pv.setSurfaceProvider(preview.surfaceProvider)
 
-                val pv = Preview.Builder()
-                    .setResolutionSelector(
-                        ResolutionSelector.Builder().setAspectRatioStrategy(aspect).build()
-                    )
-                    .build()
-                pv.setSurfaceProvider(preview.surfaceProvider)
-
-                // Sensörün verebildiği en yüksek çözünürlüğü iste
-                val selBuilder = ResolutionSelector.Builder()
-                    .setAspectRatioStrategy(aspect)
-                    .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-                if (highRes) {
-                    selBuilder.setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
-                }
-                val captureSelector = selBuilder.build()
-                val ic = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                    .setResolutionSelector(captureSelector)
-                    .setJpegQuality(100)
-                    .build()
-
-                val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-                provider.unbindAll()
-                camera = provider.bindToLifecycle(this, selector, pv, ic)
-                imageCapture = ic
-
-                val res = ic.resolutionInfo?.resolution
-                mpText.text = if (res != null) {
-                    val mp = res.width.toLong() * res.height / 1_000_000.0
-                    String.format("%.0f MP · %d×%d", mp, res.width, res.height)
-                } else ""
+            val selBuilder = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(aspect)
+                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+            if (highRes) {
+                selBuilder.setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
             }
+            val ic = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setResolutionSelector(selBuilder.build())
+                .setJpegQuality(100)
+                .build()
+
+            val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+            p.unbindAll()
+            camera = p.bindToLifecycle(this, selector, pv, ic)
+            imageCapture = ic
+
+            val res = ic.resolutionInfo?.resolution
+            normalMp = if (res != null) {
+                val mp = res.width.toLong() * res.height / 1_000_000.0
+                String.format("%.0f MP", mp)
+            } else ""
+            applyZoom()
             true
         } catch (e: Exception) {
             false
         }
     }
 
+    // ---------- Yakınlaştırma ----------
+
+    private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics).toInt()
+
+    private fun setupZoomChips() {
+        for (z in zoomSteps) {
+            val tv = TextView(this)
+            tv.text = if (z < 10f) "${z.toInt()}x" else "${z.toInt()}x"
+            tv.setTextColor(0xFFFFFFFF.toInt())
+            tv.textSize = 14f
+            tv.gravity = android.view.Gravity.CENTER
+            tv.setPadding(dp(14f), 0, dp(14f), 0)
+            tv.setBackgroundResource(R.drawable.chip)
+            val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36f))
+            lp.marginEnd = dp(8f)
+            tv.layoutParams = lp
+            tv.setOnClickListener { setZoom(z) }
+            zoomRow.addView(tv)
+            chipViews.add(tv)
+        }
+    }
+
+    private fun setZoom(z: Float) {
+        zoom = z.coerceIn(1f, 200f)
+        applyZoom()
+    }
+
+    private fun applyZoom() {
+        val maxCam = camera?.cameraInfo?.zoomState?.value?.maxZoomRatio ?: 1f
+        camZoom = min(zoom, max(1f, maxCam))
+        camera?.cameraControl?.setZoomRatio(camZoom)
+        val extra = zoom / camZoom
+        preview.scaleX = extra
+        preview.scaleY = extra
+        zoomText.text = if (zoom < 10f) String.format("%.1fx", zoom) else String.format("%.0fx", zoom)
+        for ((i, tv) in chipViews.withIndex()) {
+            tv.setBackgroundResource(if (kotlin.math.abs(zoomSteps[i] - zoom) < 0.05f) R.drawable.chip_on else R.drawable.chip)
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun setupTapToFocus() {
+    private fun setupTouch() {
+        var scaling = false
+        val detector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                scaling = true
+                return true
+            }
+
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                setZoom(zoom * d.scaleFactor)
+                return true
+            }
+        })
         preview.setOnTouchListener { v, ev ->
-            if (ev.action == MotionEvent.ACTION_UP) {
+            detector.onTouchEvent(ev)
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) scaling = false
+            if (ev.actionMasked == MotionEvent.ACTION_UP && !scaling) {
                 val cam = camera
                 if (cam != null) {
                     val point = preview.meteringPointFactory.createPoint(ev.x, ev.y)
-                    cam.cameraControl.startFocusAndMetering(
-                        FocusMeteringAction.Builder(point).build()
-                    )
+                    cam.cameraControl.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
                     hint("Netlendi")
                 }
                 v.performClick()
@@ -213,53 +367,91 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ---------- Çekim ----------
+
     private fun shoot() {
-        val ic = imageCapture ?: return
         if (busy) return
+        val ic = imageCapture ?: return
+        menuPanel.visibility = View.GONE
         busy = true
         shutter.alpha = 0.4f
+        val useMax = maxUsable() && modeIdx == 0
         val count = modes[modeIdx]
+        val ai = aiOn
+        val target = when (sizeIdx) {
+            1 -> 3840
+            2 -> 7680
+            else -> 0
+        }
 
         lifecycleScope.launch {
             try {
-                val shots = ArrayList<ByteArray>(count)
-                var rotation = 0
-                for (i in 0 until count) {
-                    if (count > 1) showStatus("Sabit tut… ${i + 1}/$count")
-                    val (bytes, rot) = capture(ic)
-                    shots.add(bytes)
-                    rotation = rot
-                    if (i == 0) flashEffect()
+                val shots: List<ByteArray>
+                val rotation: Int
+                val crop: Float
+                val mi = maxInfo
+                if (useMax && mi != null) {
+                    val r = captureMax(mi)
+                    shots = listOf(r)
+                    rotation = mi.sensorOrientation
+                    crop = zoom // 50 MP çekimde donanım zoom yok, tamamı kırpma
+                } else {
+                    val r = captureBurst(ic, count)
+                    shots = r.first
+                    rotation = r.second
+                    crop = zoom / camZoom
                 }
-                showStatus("İşleniyor…")
-                val target = when (sizeIdx) {
-                    1 -> 3840
-                    2 -> 7680
-                    else -> 0
-                }
+                showStatus(if (ai) "Yapay zeka hazırlanıyor…" else "İşleniyor…")
                 val result = withContext(Dispatchers.Default) {
-                    Processor.process(this@MainActivity, shots, rotation, target) { msg ->
+                    Processor.process(this@MainActivity, shots, rotation, target, crop, ai) { msg ->
                         runOnUiThread { showStatus(msg) }
                     }
                 }
-                shots.clear()
                 lastUri = result.uri
                 thumb.setImageBitmap(result.thumb)
-                showStatus("Kaydedildi · ${result.width}×${result.height}")
-                delay(1600)
+                val mp = result.width.toLong() * result.height / 1_000_000
+                showStatus("Kaydedildi · ${result.width}×${result.height} ($mp MP)")
+                delay(1800)
                 hideStatus()
             } catch (oom: OutOfMemoryError) {
-                showStatus("Bellek yetmedi. 4K veya Süper 4 seçip tekrar dene.")
+                showStatus("Bellek yetmedi. 4K seçip tekrar dene.")
                 delay(3000)
                 hideStatus()
             } catch (e: Exception) {
                 showStatus("Hata: ${e.message ?: "bilinmiyor"}")
-                delay(3000)
+                delay(3500)
                 hideStatus()
             } finally {
                 busy = false
                 shutter.alpha = 1f
             }
+        }
+    }
+
+    private suspend fun captureBurst(ic: ImageCapture, count: Int): Pair<List<ByteArray>, Int> {
+        val shots = ArrayList<ByteArray>(count)
+        var rotation = 0
+        for (i in 0 until count) {
+            if (count > 1) showStatus("Sabit tut… ${i + 1}/$count")
+            val (bytes, rot) = capture(ic)
+            shots.add(bytes)
+            rotation = rot
+            if (i == 0) flashEffect()
+        }
+        return Pair(shots, rotation)
+    }
+
+    private suspend fun captureMax(mi: MaxResCamera.Info): ByteArray {
+        showStatus("${mi.megapixels} MP çekiliyor… sabit tut")
+        provider?.unbindAll()
+        camera = null
+        delay(400)
+        try {
+            val bytes = MaxResCamera.capture(this, mi)
+            flashEffect()
+            return bytes
+        } finally {
+            startCamera()
         }
     }
 

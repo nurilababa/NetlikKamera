@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
@@ -43,12 +44,15 @@ object Processor {
         shots: List<ByteArray>,
         rotation: Int,
         targetLong: Int,
+        crop: Float,
+        ai: Boolean,
         progress: (String) -> Unit
     ): Result {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(shots[0], 0, shots[0].size, bounds)
-        val srcW = bounds.outWidth
-        val srcH = bounds.outHeight
+        val c = max(1f, crop)
+        val srcW = max(16, (bounds.outWidth / c).roundToInt())
+        val srcH = max(16, (bounds.outHeight / c).roundToInt())
         val stacked = shots.size > 1
 
         // Çoklu karede bellek için çalışma boyutunu sınırla
@@ -61,7 +65,7 @@ object Processor {
         val work: Bitmap
         if (!stacked) {
             progress("İşleniyor…")
-            val decoded = decode(shots[0], max(w, h), mutable = true)
+            val decoded = decode(shots[0], max(w, h), true, c)
             work = if (decoded.width == w && decoded.height == h && decoded.isMutable) decoded
             else {
                 val b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -70,31 +74,11 @@ object Processor {
                 b
             }
         } else {
-            work = stack(shots, w, h, progress)
+            work = stack(shots, w, h, c, progress)
         }
 
-        progress("Netleştiriliyor…")
-        enhance(work, stacked)
-
-        var out = work
-        if (targetLong > 0) {
-            val cur = max(work.width, work.height)
-            // Yalnızca belirgin fark varsa ölçekle (8K'dan büyük sensörü küçültme)
-            val shouldScale = if (targetLong > cur) targetLong > cur * 1.05f else targetLong < cur * 0.95f && targetLong == 3840
-            if (shouldScale) {
-                progress(if (targetLong > cur) "${if (targetLong >= 7680) "8K" else "4K"}'ya büyütülüyor…" else "4K'ya ayarlanıyor…")
-                val s = targetLong.toFloat() / cur
-                val scaled = Bitmap.createScaledBitmap(
-                    work, (work.width * s).roundToInt(), (work.height * s).roundToInt(), true
-                )
-                if (scaled !== work) work.recycle()
-                out = scaled
-                if (s > 1f) {
-                    progress("Son rötuş…")
-                    if (out.isMutable) sharpenOnly(out, 0.45f)
-                }
-            }
-        }
+        val out: Bitmap = if (ai) aiPipeline(ctx, work, targetLong, progress)
+        else classicPipeline(work, stacked, targetLong, progress)
 
         progress("Kaydediliyor…")
         val thumb = makeThumb(out, rotation)
@@ -105,11 +89,67 @@ object Processor {
         return Result(uri, thumb, outW, outH)
     }
 
+    private fun classicPipeline(work: Bitmap, stacked: Boolean, targetLong: Int, progress: (String) -> Unit): Bitmap {
+        progress("Netleştiriliyor…")
+        enhance(work, stacked)
+        if (targetLong <= 0) return work
+        val cur = max(work.width, work.height)
+        return when {
+            targetLong > cur * 1.05f -> {
+                progress(if (targetLong >= 7680) "8K'ya büyütülüyor…" else "4K'ya büyütülüyor…")
+                val s = targetLong.toFloat() / cur
+                val up = Bitmap.createScaledBitmap(work, (work.width * s).roundToInt(), (work.height * s).roundToInt(), true)
+                if (up !== work) work.recycle()
+                if (up.isMutable) sharpenOnly(up, 0.45f)
+                up
+            }
+            targetLong == 3840 && targetLong < cur * 0.95f -> scaleSmooth(work, targetLong, recycleSrc = true)
+            else -> work
+        }
+    }
+
+    private fun aiPipeline(ctx: Context, work: Bitmap, targetLong: Int, progress: (String) -> Unit): Bitmap {
+        progress("Yapay zeka hazırlanıyor…")
+        process3(work, buildLut(work), 0.18f, 0f, 0f, 4f) // sadece ışık ve renk
+        val tgt = if (targetLong > 0) targetLong else 4096
+        val inLong = min(max(work.width, work.height), max(64, tgt / 4))
+        val small = scaleSmooth(work, inLong, recycleSrc = true)
+        var up = AiEnhancer.upscale(ctx, small) { pct -> progress("Yapay zeka çalışıyor %$pct") }
+        small.recycle()
+        val cur = max(up.width, up.height)
+        if (cur < tgt * 0.95f) {
+            progress("Boyutlandırılıyor…")
+            val s = tgt.toFloat() / cur
+            val big = Bitmap.createScaledBitmap(up, (up.width * s).roundToInt(), (up.height * s).roundToInt(), true)
+            if (big !== up) up.recycle()
+            up = big
+        }
+        progress("Son rötuş…")
+        if (up.isMutable) sharpenOnly(up, 0.2f)
+        return up
+    }
+
+    /** Kaliteli küçültme: yarıya yarıya inerek (kırçıl kenar olmasın) */
+    private fun scaleSmooth(src: Bitmap, targetLong: Int, recycleSrc: Boolean): Bitmap {
+        var cur = src
+        while (max(cur.width, cur.height) / 2 >= targetLong) {
+            val half = Bitmap.createScaledBitmap(cur, max(1, cur.width / 2), max(1, cur.height / 2), true)
+            if (cur !== src || recycleSrc) { if (half !== cur) cur.recycle() }
+            cur = half
+        }
+        val long = max(cur.width, cur.height)
+        if (long == targetLong) return cur
+        val s = targetLong.toFloat() / long
+        val fin = Bitmap.createScaledBitmap(cur, max(1, (cur.width * s).roundToInt()), max(1, (cur.height * s).roundToInt()), true)
+        if (fin !== cur && (cur !== src || recycleSrc)) cur.recycle()
+        return if (fin.isMutable) fin else fin.copy(Bitmap.Config.ARGB_8888, true).also { fin.recycle() }
+    }
+
     // ---------- Kare birleştirme ----------
 
     private class Gray(val w: Int, val h: Int, val g: FloatArray)
 
-    private fun stack(shots: List<ByteArray>, w: Int, h: Int, progress: (String) -> Unit): Bitmap {
+    private fun stack(shots: List<ByteArray>, w: Int, h: Int, crop: Float, progress: (String) -> Unit): Bitmap {
         val n = w * h
         val sr = ShortArray(n)
         val sg = ShortArray(n)
@@ -123,7 +163,7 @@ object Processor {
 
         for ((i, bytes) in shots.withIndex()) {
             progress("Kareler hizalanıyor ${i + 1}/${shots.size}")
-            val bmp = decode(bytes, max(w, h), mutable = false)
+            val bmp = decode(bytes, max(w, h), false, crop)
             val g = gray(bmp)
             var dx = 0f
             var dy = 0f
@@ -367,19 +407,34 @@ object Processor {
 
     // ---------- Yardımcılar ----------
 
-    private fun decode(bytes: ByteArray, targetLong: Int, mutable: Boolean): Bitmap {
+    private fun decode(bytes: ByteArray, targetLong: Int, mutable: Boolean, crop: Float): Bitmap {
         val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, b)
+        val fw = b.outWidth
+        val fh = b.outHeight
+        val cw = max(16, (fw / crop).roundToInt())
+        val ch = max(16, (fh / crop).roundToInt())
         var sample = 1
-        val long = max(b.outWidth, b.outHeight)
+        val long = max(cw, ch)
         while (long / (sample * 2) >= targetLong) sample *= 2
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inMutable = mutable
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            ?: throw IllegalStateException("Fotoğraf çözülemedi")
+        if (crop <= 1.001f) {
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                ?: throw IllegalStateException("Fotoğraf çözülemedi")
+        }
+        // Yakınlaştırma: sadece ortadaki bölgeyi çöz
+        @Suppress("DEPRECATION")
+        val dec = if (Build.VERSION.SDK_INT >= 31) BitmapRegionDecoder.newInstance(bytes, 0, bytes.size)
+        else BitmapRegionDecoder.newInstance(bytes, 0, bytes.size, false)
+        val left = (fw - cw) / 2
+        val top = (fh - ch) / 2
+        val bmp = dec?.decodeRegion(android.graphics.Rect(left, top, left + cw, top + ch), opts)
+        dec?.recycle()
+        return bmp ?: throw IllegalStateException("Fotoğraf çözülemedi")
     }
 
     private fun makeThumb(bmp: Bitmap, rotation: Int): Bitmap {

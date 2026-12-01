@@ -3,3 +3,5 @@ build/
 local.properties
 .idea/
 *.iml
+model/
+app/src/main/assets/esrgan_x4.onnx
